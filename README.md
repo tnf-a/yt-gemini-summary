@@ -1,9 +1,9 @@
 # yt-gemini-summary
 
 Ein Tampermonkey-Skript für YouTube: An jedem Video gibt es einen **✦ Gemini**-Button.
-Ein Klick holt das Transkript des Videos und öffnet Gemini in einem **Hintergrund-Tab**.
-Dort schickt das Skript den Prompt automatisch ab: Gemini fasst das Video ausführlich
-zusammen und ordnet es kritisch ein. Ziel: 5 Minuten lesen statt 25 Minuten zuhören.
+Ein Klick öffnet Gemini in einem **Hintergrund-Tab** und schickt den Link zum Video mit
+dem Prompt automatisch ab. Gemini sieht sich das Video selbst an, ordnet es ein und fasst
+es zusammen. Ziel: höchstens 3 Minuten lesen statt 25 Minuten zuhören.
 
 ## Installation (Vivaldi + Tampermonkey)
 
@@ -26,49 +26,38 @@ wieder einfügen.
   Teilen usw.
 * **Vorschaubilder** (Seitenleiste, Startseite, Suche, Abos, Playlists): Fährt man mit
   der Maus darüber, erscheint oben links ein rundes **✦**. Shorts sind bewusst ausgenommen.
-* Nach dem Klick dreht sich das Symbol, bis das Transkript geladen ist (meist 1–3 s).
-  Danach öffnet sich der Gemini-Tab im Hintergrund und unten links erscheint eine
-  kurze Meldung. Du kannst auf YouTube weiterklicken und mehrere Videos nacheinander
-  anstoßen.
-* ✓ = mit Transkript gesendet, ⚠ = ohne Transkript (nur Link, Gemini wertet das Video
-  dann selbst aus), ✕ = Fehler (Details in der Browser-Konsole, Filter `yt-gemini`).
+* Nach dem Klick öffnet sich der Gemini-Tab sofort im Hintergrund, und unten links
+  erscheint eine kurze Meldung. Du kannst auf YouTube weiterklicken und mehrere Videos
+  nacheinander anstoßen.
+* ✓ = gesendet, ✕ = Fehler (Details in der Browser-Konsole, Filter `yt-gemini`).
 
 ## Prompt anpassen
 
-Der Prompt steht ganz oben im Skript (`const PROMPT = …`). Standard:
+Der Prompt steht ganz oben im Skript (`const PROMPT = …`). Standard, insgesamt höchstens
+etwa 3 Minuten Lesezeit:
 
-1. Ausführliche Zusammenfassung, gegliedert nach den Themenabschnitten des Videos, mit
-   konkreten Argumenten, Zahlen und Beispielen. Etwa 5 Minuten Lesezeit.
-2. Danach eine knappe kritische Einordnung: belegt oder behauptet, wer spricht mit
-   welchem Interesse, was fehlt, Vertrauenswürdigkeit.
-3. Antwort auf Deutsch.
+1. **Auf einen Blick:** ein Absatz mit Inhalt und Fazit. Passt der Titel zum Inhalt oder
+   ist er Clickbait? Wie lautet die ehrliche Antwort auf das, was der Titel anreißt?
+   Welche Schlüsse kann man ziehen? Danach kannst du entscheiden, ob du weiterliest.
+2. **Einordnung:** Wer spricht bzw. wer steht hinter dem Kanal, welche Eigeninteressen
+   gibt es (Sponsoring, Produkte, Affiliate, politische Richtung), was ist belegt und was
+   nur behauptet, was ist einseitig?
+3. **Ausführliche Zusammenfassung** nach Themenabschnitten.
 
-Danach folgen Titel, Kanal, Link, Länge und das Transkript.
+Kann Gemini das Video nicht abrufen, soll es das sagen, statt zu raten. Mitgeschickt
+werden der Titel (soweit auf der Seite lesbar) und der Link.
 
 ## So funktioniert's
 
-**Transkript** – drei Wege, in dieser Reihenfolge:
-
-1. YouTubes interne Transkript-Schnittstelle (`youtubei/v1/get_transcript`), dieselbe,
-   die auch das Transkript-Panel nutzt. Läuft mit deiner YouTube-Anmeldung.
-2. Die klassische Untertitel-Datei (`timedtext`). Die braucht seit 2025 oft ein PO-Token
-   und liefert dann leer zurück. Deshalb ist sie nur der zweite Weg.
-3. Nur beim gerade laufenden Video: das Transkript-Panel öffnen und auslesen.
-
-Für Videos aus der Seitenleiste lädt das Skript die Videoseite unsichtbar im
-Hintergrund, es öffnet sich kein zusätzlicher Tab.
-
-Sprache: Bevorzugt wird ein manuelles Transkript in der Originalsprache, sonst das
-automatisch erzeugte. Das Transkript geht als Fließtext ohne Zeitstempel und ungekürzt
-an Gemini. Wenn YouTube Kapitel liefert, stehen die Kapitelnamen als
-`[Kapitel: …]`-Zeilen dazwischen. Das hilft Gemini bei der Gliederung.
-
-**Übergabe an Gemini:** Gemini kennt keinen offiziellen Link mit vorausgefülltem
-Prompt, und ein Transkript wäre dafür ohnehin zu lang. Das Skript legt den Prompt
-deshalb im Tampermonkey-Speicher ab und öffnet `gemini.google.com/app#ytgs=<id>` im
-Hintergrund. Auf der Gemini-Seite liest dasselbe Skript den Prompt aus, schreibt ihn ins
-Eingabefeld und klickt auf Senden. Der Chat landet ganz normal in deinem
+Gemini kennt keinen offiziellen Link mit vorausgefülltem Prompt. Das Skript legt den
+Prompt deshalb im Tampermonkey-Speicher ab und öffnet `gemini.google.com/app#ytgs=<id>`
+im Hintergrund. Auf der Gemini-Seite liest dasselbe Skript den Prompt aus, schreibt ihn
+ins Eingabefeld und klickt auf Senden. Der Chat landet ganz normal in deinem
 Gemini-Verlauf, mit dem Standard-Google-Konto.
+
+Ein Transkript wird bewusst nicht mitgeschickt. Gemini greift selbst auf YouTube-Videos
+zu, und das Laden des Transkripts klappte wegen YouTubes Schutzmaßnahmen nicht
+zuverlässig.
 
 ## Wenn etwas nicht mehr geht
 
@@ -76,7 +65,6 @@ YouTube und Gemini ändern ihre Seiten regelmäßig. Typische Stellen im Skript:
 
 * Button fehlt auf der Videoseite → Selektoren in `ensureWatchButton`
 * ✦ fehlt auf Vorschaubildern → `thumbnailAnchor`
-* immer ⚠ (kein Transkript) → `transcriptViaInnertube`
 * Gemini-Tab bleibt leer oder sendet nicht → `EDITOR_SEL` / `SEND_SEL` in `geminiMain`
 
 ## Tests
@@ -85,5 +73,4 @@ YouTube und Gemini ändern ihre Seiten regelmäßig. Typische Stellen im Skript:
 node test/run-tests.js
 ```
 
-Die Tests prüfen die Teile ohne Browser: JSON aus der YouTube-Seite lesen, Transkript
-zerlegen, Spurwahl und Prompt.
+Die Tests prüfen die Teile ohne Browser: Prompt-Aufbau und das Erkennen von Video-Links.

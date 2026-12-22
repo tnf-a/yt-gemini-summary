@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         YouTube → Gemini: Zusammenfassen & einordnen
 // @namespace    https://github.com/tnf-a/yt-gemini-summary
-// @version      1.0.0
-// @description  Button an jedem YouTube-Video: Transkript holen, an Gemini schicken, ausführlich zusammenfassen und kritisch einordnen lassen.
+// @version      2.0.0
+// @description  Button an jedem YouTube-Video: Link an Gemini schicken, kurz einordnen und zusammenfassen lassen.
 // @match        https://www.youtube.com/*
 // @match        https://gemini.google.com/*
 // @grant        GM_setValue
@@ -10,7 +10,6 @@
 // @grant        GM_deleteValue
 // @grant        GM_listValues
 // @grant        GM_openInTab
-// @grant        unsafeWindow
 // @run-at       document-start
 // @noframes
 // ==/UserScript==
@@ -20,189 +19,49 @@
 
   // ───────────────────────────── Prompt (hier anpassen) ─────────────────────────────
 
-  const PROMPT = `Fasse dieses YouTube-Video so ausführlich zusammen, dass ich es mir nicht mehr ansehen muss. Gliedere die Zusammenfassung nach den Themenabschnitten des Videos mit Zwischenüberschriften und gib Argumente, Zahlen, Beispiele und Schlussfolgerungen konkret wieder – nicht nur „es wird erklärt, dass …“. Länge: etwa 5 Minuten Lesezeit, bei kurzen Videos entsprechend weniger.
+  const PROMPT = `Werte dieses YouTube-Video (Link unten) für mich aus, damit ich es mir nicht ansehen muss. Deine gesamte Antwort soll höchstens etwa 3 Minuten Lesezeit haben (rund 600 Wörter). Halte dich an diese Reihenfolge:
 
-Danach eine knappe kritische Einordnung: Welche Aussagen sind belegt, welche nur behauptet? Wer spricht, mit welchem Interesse (Sponsoring, Produkt, politische Richtung)? Was fehlt oder ist einseitig dargestellt? Abschließend: Wie vertrauenswürdig ist der Inhalt insgesamt?
+1. **Auf einen Blick** – ein einziger Absatz: Worum geht es, und was ist das Fazit des Videos? Passt der Titel zum Inhalt oder ist er Clickbait – und wie lautet die ehrliche Antwort auf das, was der Titel anreißt? Welche Schlüsse kann man aus dem Video ziehen?
 
-Antworte auf Deutsch.`;
+2. **Einordnung** – Wer spricht bzw. wer steht hinter dem Kanal (Hintergrund, Fachkompetenz)? Welche Eigeninteressen gibt es (Sponsoring, eigene Produkte, Affiliate-Links, politische Richtung)? Kritische Beurteilung: Welche Aussagen sind belegt, welche nur behauptet, was ist einseitig dargestellt oder fehlt?
 
-  const NO_TRANSCRIPT_NOTE =
-    'Hinweis: Für dieses Video konnte kein Transkript geladen werden. Bitte werte das Video über den Link aus.';
+3. **Ausführliche Zusammenfassung** – gegliedert nach den Themenabschnitten des Videos mit Zwischenüberschriften. Argumente, Zahlen und Beispiele konkret wiedergeben, nicht nur „es wird erklärt, dass …“.
+
+Falls du auf das Video nicht zugreifen kannst, sag das ausdrücklich, statt Inhalte zu erraten. Antworte auf Deutsch.`;
 
   const GEMINI_URL = 'https://gemini.google.com/app';
   const JOB_PREFIX = 'ytgs_job_';
   const JOB_MAX_AGE_MS = 10 * 60 * 1000;
 
   // ───────────────────────────── Reine Hilfsfunktionen ─────────────────────────────
-  // (ohne DOM, werden auch von test/run-tests.js geprüft)
 
-  /** Schneidet das JSON-Objekt aus, das nach `marker` im HTML beginnt. */
-  function extractJsonAfter(html, marker) {
-    let from = 0;
-    while (true) {
-      const idx = html.indexOf(marker, from);
-      if (idx < 0) return null;
-      const start = html.indexOf('{', idx + marker.length);
-      if (start < 0) return null;
-      const end = findObjectEnd(html, start);
-      if (end > 0) {
-        try {
-          return JSON.parse(html.slice(start, end + 1));
-        } catch (_) { /* nächsten Treffer probieren */ }
-      }
-      from = idx + marker.length;
-    }
+  function buildPrompt({ videoId, title }) {
+    const head = [];
+    if (title) head.push(`Titel: ${title}`);
+    head.push(`Link: https://www.youtube.com/watch?v=${videoId}`);
+    return `${PROMPT}\n\n${head.join('\n')}`;
   }
 
-  function findObjectEnd(s, start) {
-    let depth = 0, inStr = false, esc = false;
-    for (let i = start; i < s.length; i++) {
-      const c = s[i];
-      if (inStr) {
-        if (esc) esc = false;
-        else if (c === '\\') esc = true;
-        else if (c === '"') inStr = false;
-        continue;
-      }
-      if (c === '"') inStr = true;
-      else if (c === '{') depth++;
-      else if (c === '}') { depth--; if (depth === 0) return i; }
-    }
-    return -1;
-  }
-
-  /** Alle Werte zu `key` irgendwo im Objektbaum, in Dokumentreihenfolge. */
-  function findAll(obj, key, out = []) {
-    if (!obj || typeof obj !== 'object') return out;
-    if (Array.isArray(obj)) { for (const v of obj) findAll(v, key, out); return out; }
-    for (const k of Object.keys(obj)) {
-      if (k === key) out.push(obj[k]);
-      findAll(obj[k], key, out);
-    }
-    return out;
-  }
-
-  /** Text aus den verschiedenen YouTube-Textformaten. */
-  function textOf(t) {
-    if (t == null) return '';
-    if (typeof t === 'string') return t;
-    if (typeof t.simpleText === 'string') return t.simpleText;
-    if (Array.isArray(t.runs)) return t.runs.map(r => r.text || '').join('');
-    if (typeof t.content === 'string') return t.content;
-    return '';
+  function videoIdFromHref(href, base = 'https://www.youtube.com') {
+    try {
+      const u = new URL(href, base);
+      if (u.pathname !== '/watch') return null;
+      return u.searchParams.get('v');
+    } catch (_) { return null; }
   }
 
   function clean(s) {
-    return s.replace(/\u200b/g, '').replace(/\s+/g, ' ').trim();
-  }
-
-  /**
-   * Liest Segmente und Kapitelüberschriften aus einer get_transcript-Antwort.
-   * Ergebnis: Fließtext, Kapitel als eigene Zeilen „[Kapitel: …]“.
-   */
-  function parseTranscriptResponse(resp) {
-    const parts = [];
-    (function walk(o) {
-      if (!o || typeof o !== 'object') return;
-      if (Array.isArray(o)) { o.forEach(walk); return; }
-      for (const k of Object.keys(o)) {
-        const v = o[k];
-        if (k === 'transcriptSegmentRenderer') {
-          const t = clean(textOf(v.snippet));
-          if (t) parts.push({ type: 'seg', text: t });
-        } else if (k === 'transcriptSectionHeaderRenderer') {
-          const t = clean(
-            textOf(v.snippet) ||
-            textOf(v.sectionHeader?.sectionHeaderViewModel?.headline) ||
-            textOf(v.title)
-          );
-          if (t) parts.push({ type: 'chapter', text: t });
-        } else {
-          walk(v);
-        }
-      }
-    })(resp);
-    return joinParts(parts);
-  }
-
-  function joinParts(parts) {
-    let out = '';
-    let line = [];
-    const flush = () => { if (line.length) { out += line.join(' ') + '\n'; line = []; } };
-    for (const p of parts) {
-      if (p.type === 'chapter') { flush(); out += `\n[Kapitel: ${p.text}]\n`; }
-      else line.push(p.text);
-    }
-    flush();
-    return out.trim();
-  }
-
-  /** timedtext im json3-Format → Fließtext. */
-  function parseJson3(data) {
-    const words = [];
-    for (const ev of data?.events || []) {
-      for (const seg of ev.segs || []) if (seg.utf8) words.push(seg.utf8);
-    }
-    return clean(words.join(' '));
-  }
-
-  function trackName(t) {
-    return clean(textOf(t?.name));
-  }
-
-  /**
-   * Welche Untertitelspur? Manuell in Originalsprache > automatisch erzeugt
-   * (das ist die gesprochene Sprache) > Standardspur > erste.
-   */
-  function chooseTrack(playerResponse) {
-    const r = playerResponse?.captions?.playerCaptionsTracklistRenderer;
-    const tracks = r?.captionTracks || [];
-    if (!tracks.length) return null;
-    const asr = tracks.find(t => t.kind === 'asr');
-    if (asr) {
-      const base = asr.languageCode.split('-')[0];
-      const manual = tracks.find(t => t.kind !== 'asr' && t.languageCode.split('-')[0] === base);
-      return manual || asr;
-    }
-    const audio = r.audioTracks?.[r.defaultAudioTrackIndex ?? 0];
-    const def = audio && tracks[audio.defaultCaptionTrackIndex];
-    return def || tracks[0];
-  }
-
-  function formatDuration(sec) {
-    sec = Number(sec) || 0;
-    if (!sec) return '';
-    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
-    const pad = n => String(n).padStart(2, '0');
-    return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
-  }
-
-  function buildPrompt({ videoId, title, channel, lengthSeconds, transcript, lang }) {
-    const head = [
-      `Titel: ${title || '(unbekannt)'}`,
-      `Kanal: ${channel || '(unbekannt)'}`,
-      `Link: https://www.youtube.com/watch?v=${videoId}`,
-    ];
-    const dur = formatDuration(lengthSeconds);
-    if (dur) head.push(`Länge: ${dur}`);
-    const body = transcript
-      ? `Transkript${lang ? ` (${lang})` : ''}:\n${transcript}`
-      : NO_TRANSCRIPT_NOTE;
-    return `${PROMPT}\n\n${head.join('\n')}\n\n${body}`;
+    return (s || '').replace(/\u200b/g, '').replace(/\s+/g, ' ').trim();
   }
 
   if (typeof window === 'undefined') {
-    module.exports = {
-      extractJsonAfter, findAll, textOf, parseTranscriptResponse, parseJson3,
-      chooseTrack, formatDuration, buildPrompt, trackName,
-    };
+    module.exports = { buildPrompt, videoIdFromHref, clean };
     return;
   }
 
   // ───────────────────────────── Allgemein (Browser) ─────────────────────────────
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
-  const log = (...a) => console.debug('[yt-gemini]', ...a);
 
   function onReady(fn) {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn, { once: true });
@@ -224,7 +83,6 @@ Antworte auf Deutsch.`;
     for (const [k, v] of Object.entries(props)) {
       if (k === 'class') e.className = v;
       else if (k === 'text') e.textContent = v;
-      else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
       else e.setAttribute(k, v);
     }
     for (const c of children) e.append(c);
@@ -237,184 +95,6 @@ Antworte auf Deutsch.`;
   // ───────────────────────────── YouTube ─────────────────────────────
 
   function youtubeMain() {
-    const page = unsafeWindow;
-
-    // ---------- Daten holen ----------
-
-    function ytcfgGet(key) {
-      try { return page.ytcfg?.get?.(key) ?? page.ytcfg?.data_?.[key]; } catch (_) { return undefined; }
-    }
-
-    async function fetchWatchPage(videoId) {
-      const res = await fetch(`/watch?v=${encodeURIComponent(videoId)}&bpctr=9999999999&has_verified=1`, {
-        credentials: 'include',
-      });
-      if (!res.ok) throw new Error(`Videoseite HTTP ${res.status}`);
-      const html = await res.text();
-      const player =
-        extractJsonAfter(html, 'var ytInitialPlayerResponse = ') ||
-        extractJsonAfter(html, 'ytInitialPlayerResponse = ');
-      const data =
-        extractJsonAfter(html, 'var ytInitialData = ') ||
-        extractJsonAfter(html, 'ytInitialData = ');
-      let cfg = null;
-      if (!ytcfgGet('INNERTUBE_CONTEXT')) {
-        let from = 0;
-        while (!cfg) {
-          const i = html.indexOf('ytcfg.set({', from);
-          if (i < 0) break;
-          const obj = extractJsonAfter(html.slice(i), 'ytcfg.set(');
-          if (obj?.INNERTUBE_CONTEXT) cfg = obj;
-          from = i + 10;
-        }
-      }
-      return { player, data, cfg };
-    }
-
-    async function sapisidHash() {
-      const m = document.cookie.match(/(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID)=([^;]+)/);
-      if (!m || !crypto?.subtle) return null;
-      const ts = Math.floor(Date.now() / 1000);
-      const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(`${ts} ${m[1]} ${location.origin}`));
-      const hex = [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
-      return `SAPISIDHASH ${ts}_${hex}`;
-    }
-
-    async function innertube(endpoint, body, cfg) {
-      const context = ytcfgGet('INNERTUBE_CONTEXT') || cfg?.INNERTUBE_CONTEXT;
-      const key = ytcfgGet('INNERTUBE_API_KEY') || cfg?.INNERTUBE_API_KEY;
-      const version = ytcfgGet('INNERTUBE_CLIENT_VERSION') || cfg?.INNERTUBE_CLIENT_VERSION || context?.client?.clientVersion;
-      if (!context) throw new Error('kein INNERTUBE_CONTEXT');
-      const headers = {
-        'Content-Type': 'application/json',
-        'X-Youtube-Client-Name': '1',
-        'X-Youtube-Client-Version': version || '',
-        'X-Origin': location.origin,
-      };
-      const auth = await sapisidHash();
-      const url = `/youtubei/v1/${endpoint}?prettyPrint=false${key ? `&key=${key}` : ''}`;
-      const payload = JSON.stringify({ context, ...body });
-      const attempts = auth
-        ? [{ ...headers, Authorization: auth, 'X-Goog-AuthUser': String(ytcfgGet('SESSION_INDEX') ?? 0) }, headers]
-        : [headers];
-      let lastErr;
-      for (const h of attempts) {
-        try {
-          const res = await fetch(url, { method: 'POST', credentials: 'include', headers: h, body: payload });
-          if (res.ok) return await res.json();
-          lastErr = new Error(`${endpoint} HTTP ${res.status}`);
-        } catch (e) { lastErr = e; }
-      }
-      throw lastErr;
-    }
-
-    /** Weg 1: interne Transkript-Schnittstelle (wie das Transkript-Panel). */
-    async function transcriptViaInnertube(data, player, cfg) {
-      const panels = findAll(data, 'engagementPanelSectionListRenderer')
-        .filter(p => /transcript/i.test(p?.targetId || p?.panelIdentifier || ''));
-      const endpoint = findAll(panels, 'getTranscriptEndpoint')[0] || findAll(data, 'getTranscriptEndpoint')[0];
-      if (!endpoint?.params) throw new Error('kein Transkript-Panel');
-
-      let resp = await innertube('get_transcript', { params: endpoint.params }, cfg);
-
-      // Sprache: bevorzugte Spur aus dem Sprachmenü wählen, falls nicht schon aktiv
-      const wanted = trackName(chooseTrack(player));
-      const items = findAll(resp, 'transcriptFooterRenderer')
-        .flatMap(f => f?.languageMenu?.sortFilterSubMenuRenderer?.subMenuItems || []);
-      let lang = clean(textOf(items.find(i => i.selected)?.title) || '');
-      const match = wanted && items.find(i => clean(textOf(i.title)) === wanted);
-      if (match && !match.selected) {
-        const params = match.continuation?.reloadContinuationData?.continuation;
-        if (params) {
-          try {
-            const r2 = await innertube('get_transcript', { params }, cfg);
-            if (parseTranscriptResponse(r2)) { resp = r2; lang = wanted; }
-          } catch (e) { log('Sprachwechsel fehlgeschlagen', e); }
-        }
-      }
-      const text = parseTranscriptResponse(resp);
-      if (!text) throw new Error('Transkript leer');
-      return { text, lang };
-    }
-
-    /** Weg 2: klassische Untertitel-Datei (braucht inzwischen oft ein PO-Token). */
-    async function transcriptViaTimedtext(player) {
-      const track = chooseTrack(player);
-      if (!track?.baseUrl) throw new Error('keine Untertitelspur');
-      const res = await fetch(track.baseUrl + '&fmt=json3', { credentials: 'include' });
-      const body = await res.text();
-      if (!res.ok || !body) throw new Error(`timedtext ${res.status}, leer`);
-      const text = parseJson3(JSON.parse(body));
-      if (!text) throw new Error('timedtext leer');
-      return { text, lang: trackName(track) };
-    }
-
-    /** Weg 3 (nur aktuelles Video): Transkript-Panel öffnen und auslesen. */
-    async function transcriptViaPanel(videoId) {
-      if (currentVideoId() !== videoId) throw new Error('nicht das aktuelle Video');
-      const panelSel = 'ytd-engagement-panel-section-list-renderer[target-id*="transcript"]';
-      const segSel = 'ytd-transcript-segment-renderer';
-      const wasOpen = document.querySelector(`${panelSel}[visibility="ENGAGEMENT_PANEL_VISIBILITY_EXPANDED"]`);
-      if (!document.querySelector(`${panelSel} ${segSel}`)) {
-        const btn =
-          document.querySelector('ytd-video-description-transcript-section-renderer button') ||
-          [...document.querySelectorAll('ytd-watch-metadata button, #description button')]
-            .find(b => /transkript|transcript/i.test(b.getAttribute('aria-label') || b.textContent || ''));
-        if (!btn) throw new Error('kein Transkript-Knopf');
-        btn.click();
-      }
-      const ok = await waitFor(() => document.querySelector(`${panelSel} ${segSel}`), 10000);
-      if (!ok) throw new Error('Panel lädt nicht');
-      await sleep(500);
-      const panel = document.querySelector(panelSel);
-      const parts = [];
-      for (const n of panel.querySelectorAll(`${segSel}, ytd-transcript-section-header-renderer`)) {
-        if (n.tagName.toLowerCase() === segSel) {
-          const t = clean(n.querySelector('.segment-text, yt-formatted-string')?.textContent || '');
-          if (t) parts.push({ type: 'seg', text: t });
-        } else {
-          const t = clean(n.textContent || '');
-          if (t) parts.push({ type: 'chapter', text: t });
-        }
-      }
-      if (!wasOpen) panel.querySelector('#visibility-button button, button[aria-label]')?.click();
-      const text = joinParts(parts);
-      if (!text) throw new Error('Panel leer');
-      return { text, lang: '' };
-    }
-
-    async function collectVideo(videoId) {
-      const { player, data, cfg } = await fetchWatchPage(videoId);
-      const vd = player?.videoDetails || {};
-      const info = {
-        videoId,
-        title: vd.title,
-        channel: vd.author,
-        lengthSeconds: vd.lengthSeconds,
-        transcript: '',
-        lang: '',
-      };
-      const ways = [
-        ['innertube', () => transcriptViaInnertube(data, player, cfg)],
-        ['timedtext', () => transcriptViaTimedtext(player)],
-        ['panel', () => transcriptViaPanel(videoId)],
-      ];
-      for (const [name, fn] of ways) {
-        try {
-          const r = await fn();
-          info.transcript = r.text;
-          info.lang = r.lang;
-          log(`Transkript über ${name}: ${r.text.length} Zeichen`);
-          break;
-        } catch (e) {
-          log(`Transkript über ${name} fehlgeschlagen:`, e?.message || e);
-        }
-      }
-      return info;
-    }
-
-    // ---------- An Gemini übergeben ----------
-
     function cleanupOldJobs() {
       for (const k of GM_listValues()) {
         if (!k.startsWith(JOB_PREFIX)) continue;
@@ -423,51 +103,62 @@ Antworte auf Deutsch.`;
       }
     }
 
-    const busy = new Set();
-
-    async function sendToGemini(videoId, ui) {
-      if (busy.has(videoId)) return;
-      busy.add(videoId);
-      ui.set('loading');
+    function sendToGemini(videoId, title, ui) {
       try {
-        const info = await collectVideo(videoId);
         cleanupOldJobs();
         const key = JOB_PREFIX + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-        GM_setValue(key, { created: Date.now(), prompt: buildPrompt(info) });
+        GM_setValue(key, { created: Date.now(), prompt: buildPrompt({ videoId, title }) });
         GM_openInTab(`${GEMINI_URL}#ytgs=${key}`, { active: false, insert: true, setParent: true });
-        if (info.transcript) {
-          const words = info.transcript.split(/\s+/).length.toLocaleString('de-DE');
-          ui.set('done');
-          toast(`Gemini-Tab geöffnet: „${info.title || videoId}“ (Transkript, ${words} Wörter)`);
-        } else {
-          ui.set('warn');
-          toast(`Gemini-Tab geöffnet: „${info.title || videoId}“ – ohne Transkript, nur mit Link`);
-        }
+        ui.set('done');
+        toast(`Gemini-Tab geöffnet: „${title || videoId}“`);
       } catch (e) {
         console.error('[yt-gemini]', e);
         ui.set('error');
         toast(`Fehler: ${e?.message || e}`);
-      } finally {
-        busy.delete(videoId);
       }
+    }
+
+    // ---------- Titel aus der Seite ----------
+
+    function currentVideoId() {
+      return location.pathname === '/watch' ? new URLSearchParams(location.search).get('v') : null;
+    }
+
+    function currentTitle() {
+      const h1 = document.querySelector('ytd-watch-metadata h1, #title h1');
+      return clean(h1?.textContent) || clean(document.title.replace(/^\(\d+\)\s*/, '').replace(/\s*-\s*YouTube$/, ''));
+    }
+
+    const ITEM_SEL = [
+      'yt-lockup-view-model', 'ytd-rich-item-renderer', 'ytd-rich-grid-media', 'ytd-compact-video-renderer',
+      'ytd-video-renderer', 'ytd-grid-video-renderer', 'ytd-playlist-video-renderer',
+      'ytd-playlist-panel-video-renderer', 'ytd-reel-item-renderer',
+    ].join(',');
+
+    function thumbnailTitle(a) {
+      const item = a.closest(ITEM_SEL);
+      if (item) {
+        const t = item.querySelector('#video-title, h3 [title], h3, [class*="lockup-metadata"] [class*="title"]');
+        const s = clean(t?.getAttribute('title') || t?.textContent);
+        if (s) return s;
+      }
+      return clean(a.getAttribute('title') || a.getAttribute('aria-label'));
     }
 
     // ---------- Oberfläche ----------
 
     const CSS = `
       .ytgs-btn { all: unset; box-sizing: border-box; cursor: pointer; display: inline-flex;
-        align-items: center; justify-content: center; gap: 6px; font: 500 14px/1 Roboto, Arial, sans-serif; }
+        align-items: center; justify-content: center; gap: 6px;
+        font: 500 14px/1 Roboto, Arial, sans-serif; color: #fff !important;
+        background: linear-gradient(135deg, #4285f4, #9b72cb 60%, #d96570) !important; }
+      .ytgs-btn:hover { filter: brightness(1.15); }
       .ytgs-btn .ytgs-icon { font-size: 16px; line-height: 1; }
-      .ytgs-btn[data-state="loading"] .ytgs-icon { animation: ytgs-spin 1s linear infinite; }
-      @keyframes ytgs-spin { to { transform: rotate(360deg); } }
-      .ytgs-watch { height: 36px; padding: 0 16px; margin-left: 8px; border-radius: 18px;
-        background: var(--yt-spec-badge-chip-background, rgba(0,0,0,.05));
-        color: var(--yt-spec-text-primary, #0f0f0f); flex: none; }
-      .ytgs-watch:hover { background: var(--yt-spec-button-chip-background-hover, rgba(0,0,0,.1)); }
+      .ytgs-watch { height: 36px; padding: 0 16px; margin-left: 8px; border-radius: 18px; flex: none;
+        box-shadow: 0 1px 3px rgba(0,0,0,.3); }
       .ytgs-hover { position: fixed; z-index: 2147483000; width: 34px; height: 34px; border-radius: 50%;
-        background: rgba(15,15,15,.85); color: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.4);
-        transition: transform .1s; }
-      .ytgs-hover:hover { transform: scale(1.12); background: #1a73e8; }
+        box-shadow: 0 1px 4px rgba(0,0,0,.5); transition: transform .1s; }
+      .ytgs-hover:hover { transform: scale(1.12); }
       .ytgs-hover[hidden] { display: none; }
       .ytgs-toast { position: fixed; left: 24px; bottom: 24px; z-index: 2147483001; max-width: 480px;
         padding: 12px 16px; border-radius: 8px; background: #323232; color: #fff;
@@ -476,7 +167,7 @@ Antworte auf Deutsch.`;
       .ytgs-toast.show { opacity: 1; }
     `;
 
-    const ICONS = { idle: '✦', loading: '◌', done: '✓', warn: '⚠', error: '✕' };
+    const ICONS = { idle: '✦', done: '✓', error: '✕' };
 
     function makeButton(className, label) {
       const icon = el('span', { class: 'ytgs-icon', text: ICONS.idle });
@@ -488,7 +179,7 @@ Antworte auf Deutsch.`;
           clearTimeout(resetTimer);
           btn.dataset.state = state;
           icon.textContent = ICONS[state];
-          if (state !== 'loading' && state !== 'idle') resetTimer = setTimeout(() => btn.ui.set('idle'), 3000);
+          if (state !== 'idle') resetTimer = setTimeout(() => btn.ui.set('idle'), 2500);
         },
       };
       // YouTube soll den Klick nicht als Link-Klick sehen
@@ -504,19 +195,7 @@ Antworte auf Deutsch.`;
       toastEl.textContent = msg;
       toastEl.classList.add('show');
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => toastEl.classList.remove('show'), 4000);
-    }
-
-    function videoIdFromHref(href) {
-      try {
-        const u = new URL(href, location.origin);
-        if (u.pathname !== '/watch') return null;
-        return u.searchParams.get('v');
-      } catch (_) { return null; }
-    }
-
-    function currentVideoId() {
-      return location.pathname === '/watch' ? new URLSearchParams(location.search).get('v') : null;
+      toastTimer = setTimeout(() => toastEl.classList.remove('show'), 3500);
     }
 
     // Button auf der Videoseite
@@ -533,7 +212,7 @@ Antworte auf Deutsch.`;
         watchBtn.addEventListener('click', e => {
           e.preventDefault(); e.stopPropagation();
           const id = currentVideoId();
-          if (id) sendToGemini(id, watchBtn.ui);
+          if (id) sendToGemini(id, currentTitle(), watchBtn.ui);
         });
       }
       if (watchBtn.parentElement !== bar) bar.append(watchBtn);
@@ -546,7 +225,7 @@ Antworte auf Deutsch.`;
       hoverBtn.hidden = true;
       hoverBtn.addEventListener('click', e => {
         e.preventDefault(); e.stopPropagation();
-        if (hoverId) sendToGemini(hoverId, hoverBtn.ui);
+        if (hoverId) sendToGemini(hoverId, hoverAnchor ? thumbnailTitle(hoverAnchor) : '', hoverBtn.ui);
       }, true);
       document.body.append(hoverBtn);
 
@@ -556,8 +235,7 @@ Antworte auf Deutsch.`;
         if (a) showHover(a);
       }, true);
       document.addEventListener('mousemove', e => {
-        if (hoverBtn.hidden || hoverBtn.dataset.state === 'loading') return;
-        if (!pointInside(e.clientX, e.clientY)) hideHover();
+        if (!hoverBtn.hidden && !pointInside(e.clientX, e.clientY)) hideHover();
       }, { passive: true, capture: true });
       window.addEventListener('scroll', () => { if (!hoverBtn.hidden) position(); }, { passive: true, capture: true });
     }
@@ -575,9 +253,8 @@ Antworte auf Deutsch.`;
     }
 
     function showHover(a) {
-      const id = videoIdFromHref(a.getAttribute('href'));
+      const id = videoIdFromHref(a.getAttribute('href'), location.origin);
       if (!id) return;
-      if (hoverBtn.dataset.state === 'loading' && hoverId !== id) return;
       hoverAnchor = a;
       hoverId = id;
       position();
@@ -649,7 +326,7 @@ Antworte auf Deutsch.`;
       await sleep(500);
       insert(editor, prompt);
       await sleep(300);
-      if (editorText(editor).length < Math.min(prompt.length, 2000) * 0.5) {
+      if (editorText(editor).length < prompt.length * 0.5) {
         insertFallback(editor, prompt);
         await sleep(300);
       }
@@ -659,7 +336,7 @@ Antworte auf Deutsch.`;
       // Absicherung: falls der Klick nicht ankam, per Enter senden
       await sleep(2500);
       const ed = findEditor();
-      if (ed && editorText(ed).length > 0 && editorText(ed).slice(0, 50) === prompt.trim().slice(0, 50)) {
+      if (ed && editorText(ed).slice(0, 50) === prompt.trim().slice(0, 50)) {
         ed.focus();
         ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
       }
@@ -672,7 +349,7 @@ Antworte auf Deutsch.`;
       range.selectNodeContents(editor);
       sel.removeAllRanges();
       sel.addRange(range);
-      try { document.execCommand('insertText', false, text); } catch (e) { log('execCommand', e); }
+      try { document.execCommand('insertText', false, text); } catch (e) { console.debug('[yt-gemini]', e); }
     }
 
     function insertFallback(editor, text) {
